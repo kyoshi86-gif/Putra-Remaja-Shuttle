@@ -14,7 +14,8 @@ import {
 } from "react-icons/fi";
 import { exportTableToExcel } from "../utils/exportTableToExcel";
 import { insertWithAutoNomor } from "../lib/dbUtils";
-import { getCustomUserId } from "../lib/authUser";
+import { requireActiveUserId } from "../lib/authUser";
+import { getWIBTimestampFromUTC } from "../utils/time";
 import { toDate } from "./SuratJalan";
 import { getEntityContext, type EntityContext } from "../lib/entityContext";
 import SearchableSelect from "../components/common/SearchableSelect";
@@ -230,6 +231,17 @@ useEffect(() => {
         query = query.eq("entity_id", targetEntity); // ✅ filter outlet
       }
 
+      // Hemat egress: tanpa pencarian ambil 1000 kasbon terbaru saja.
+      // Dengan pencarian, kata kunci dicari di server ke seluruh data
+      // sehingga kasbon lama tetap ketemu tanpa mengunduh semuanya.
+      const kata = searchQ.trim().replace(/[,()]/g, " ");
+      if (kata) {
+        query = query.or(
+          `no_kasbon.ilike.%${kata}%,keterangan.ilike.%${kata}%,status.ilike.%${kata}%,driver.ilike.%${kata}%,no_surat_jalan.ilike.%${kata}%,no_uang_saku.ilike.%${kata}%`
+        );
+      }
+      query = query.limit(1000);
+
       const { data: rows, error } = await query;
       if (error) throw error;
       setData((rows || []) as KasbonRow[]);
@@ -247,7 +259,15 @@ useEffect(() => {
     const handler = () => fetchData();
     window.addEventListener("refresh-kasbon", handler);
     return () => window.removeEventListener("refresh-kasbon", handler);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Pencarian dicari di server (debounce) agar kasbon lama tetap ketemu
+  useEffect(() => {
+    const t = setTimeout(() => fetchData(), 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQ]);
 
   // ---------- table helpers ----------
   const filtered = data.filter((r) => {
@@ -282,8 +302,8 @@ useEffect(() => {
       filename: "Kasbon.xlsx",
       sheetName: "Kasbon",
       columns: [
-        { label: "Tanggal", key: "tanggal", type: "date", format: toDate },
-        { label: "Tanggal Realisasi", key: "tanggal_realisasi", type: "date", format: toDate },
+        { label: "Tanggal", key: "tanggal", type: "date", format: toDate, formatString: "dd/mm/yyyy" },
+        { label: "Tanggal Realisasi", key: "tanggal_realisasi", type: "date", format: toDate, formatString: "dd/mm/yyyy" },
         { label: "Waktu", key: "waktu" },
         { label: "No Kasbon", key: "no_kasbon" },
         { label: "Keterangan", key: "keterangan" },
@@ -291,7 +311,7 @@ useEffect(() => {
         { label: "Jumlah Realisasi", key: "jumlah_realisasi", type: "currency" },
         { label: "Status", key: "status" },
         { label: "User ID", key: "user_id" },
-        { label: "Updated At", key: "updated_at", type: "date", format: toDate }
+        { label: "Updated At", key: "updated_at", type: "date", format: toDate, formatString: "dd/mm/yyyy hh:mm:ss" }
       ]
     });
 
@@ -345,7 +365,8 @@ useEffect(() => {
         return;
       }
 
-      const currentUser = String(await getCustomUserId() || "");
+      const currentUser = requireActiveUserId();
+      if (!currentUser) return;
       const currentEntity = selectedEntityId ?? entityCtx?.entity_id;
 
       if (isEdit && formData.id) {
@@ -733,7 +754,8 @@ useEffect(() => {
 
       const now = new Date();
       const waktuNow = now.toTimeString().slice(0, 8);
-      const userId = await getCustomUserId();
+      const userId = requireActiveUserId();
+      if (!userId) return;
 
       // ambil tanggal realisasi dari state, fallback ke hari ini
       const tanggalHeader: string =
@@ -1078,7 +1100,9 @@ useEffect(() => {
     }
 
     if (mode === "convert_us" && row) {
-      const convDate = row.tanggal && row.tanggal > today ? row.tanggal : today;
+      // Tanggal uang saku default mengikuti tanggal kasbon (bukan hari ini),
+      // supaya jejak audit kas harian sejajar dengan kasbon asalnya.
+      const convDate = row.tanggal || today;
       const usPrefix = getUsPrefix(targetEntity);
       const previewUs = await insertWithAutoNomor({
         table: "uang_saku_driver",
@@ -1193,7 +1217,8 @@ useEffect(() => {
     try {
       const now = new Date();
       const waktuNow = now.toTimeString().slice(0, 8);
-      const currentUser = String((await getCustomUserId()) || "");
+      const currentUser = requireActiveUserId();
+      if (!currentUser) return;
 
       // Kunci keras per No Surat Jalan: pastikan SJ belum dipakai di uang_saku_driver atau KUS aktif lain
       const [{ data: existingUs }, { data: existingKus }] = await Promise.all([
@@ -1663,7 +1688,8 @@ useEffect(() => {
     try {
       const now = new Date();
       const waktuNow = now.toTimeString().slice(0, 8);
-      const userId = String((await getCustomUserId()) || "");
+      const userId = requireActiveUserId();
+      if (!userId) return;
       const kasbonId = kasbonToReturn.id;
       const kasbonNo = kasbonToReturn.no_kasbon;
       const nominalKembali = Number(kasbonToReturn.jumlah_kasbon) || 0;
@@ -2132,7 +2158,9 @@ useEffect(() => {
                     )}
                   </td>
                   <td className="p-2 border text-center">{row.user_id || "-"}</td>
-                  <td className="p-2 border text-center">{row.updated_at ? new Date(row.updated_at).toLocaleString() : "-"}</td>
+                  <td className="p-2 border text-center whitespace-nowrap">
+                    {row.updated_at ? getWIBTimestampFromUTC(row.updated_at) : "-"}
+                  </td>
                 </tr>
               ))
             )}
@@ -2462,7 +2490,7 @@ useEffect(() => {
                   </span>
                 </div>
                 <p className="text-xs text-indigo-700 mt-1">
-                  Bila jadwal/SJ bergeser, Anda dapat langsung memilih No. Surat Jalan pengganti di bawah tanpa mengeluarkan kas dua kali.
+                  No. Surat Jalan terkunci sesuai kasbon ini. Bila jadwal/SJ bergeser, selesaikan konversi ini lalu ganti SJ lewat tombol Edit di menu Uang Saku Driver — keterangan baris Kas Harian akan ikut terupdate sehingga tetap sama untuk tracking audit.
                 </p>
               </div>
             )}
@@ -2522,16 +2550,21 @@ useEffect(() => {
                 <input
                   type="text"
                   value={sjSearch}
+                  readOnly={kusMode === "convert_us"}
                   onChange={(e) => {
+                    if (kusMode === "convert_us") return;
                     const val = e.target.value;
                     setSjSearch(val);
                     setShowSjDropdown(true);
                     setSjHighlightIdx(-1);
                     setKusForm((prev) => ({ ...prev, no_surat_jalan: val }));
                   }}
-                  onFocus={() => setShowSjDropdown(true)}
+                  onFocus={() => {
+                    if (kusMode !== "convert_us") setShowSjDropdown(true);
+                  }}
                   onBlur={() => setTimeout(() => setShowSjDropdown(false), 150)}
                   onKeyDown={(e) => {
+                    if (kusMode === "convert_us") return;
                     const matched = sjList.filter((sj) =>
                       sj.no_surat_jalan?.toLowerCase().includes(sjSearch.toLowerCase())
                     );
@@ -2551,11 +2584,18 @@ useEffect(() => {
                     }
                   }}
                   placeholder="Cari No Surat Jalan aktif..."
-                  className="w-full border rounded px-3 py-2"
+                  className={`w-full border rounded px-3 py-2 ${
+                    kusMode === "convert_us" ? "bg-gray-100 cursor-not-allowed font-semibold" : ""
+                  }`}
                   autoComplete="off"
                 />
+                {kusMode === "convert_us" && (
+                  <p className="text-xs text-gray-500 mt-1">
+                    Terkunci sesuai kasbon. Ganti SJ lewat tombol Edit agar keterangan Kas Harian ikut sama.
+                  </p>
+                )}
 
-                {showSjDropdown && (
+                {showSjDropdown && kusMode !== "convert_us" && (
                   <ul className="absolute z-50 w-full max-h-60 overflow-auto bg-white border rounded mt-1 shadow-lg text-sm">
                     {sjList
                       .filter((sj) =>

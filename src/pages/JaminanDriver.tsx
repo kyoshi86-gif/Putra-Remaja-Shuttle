@@ -14,12 +14,14 @@ interface JaminanRow {
   no_polisi: string;
   kode_rute: string;
   jaminan: number;
+  entity_kode: string;
 
   [key: string]: unknown; // 🔥 WAJIB TAMBAH INI
 }
 
 export default function LaporanDriver() {
   const [entityId, setEntityId] = useState<string | null>(null);
+  const [entityKodeMap, setEntityKodeMap] = useState<Record<string, string>>({});
 
   const [drivers, setDrivers] = useState<string[]>([]);
   const [driverSearch, setDriverSearch] = useState("");
@@ -30,6 +32,9 @@ export default function LaporanDriver() {
   const [data, setData] = useState<JaminanRow[]>([]);
 
   const [filtered, setFiltered] = useState<JaminanRow[]>([]);
+
+  // Ledger driver menampilkan SEMUA entity untuk semua login (pusat & outlet):
+  // saldo jaminan/potongan driver adalah satu kesatuan perusahaan, bukan per outlet.
 
   useEffect(() => {
     loadEntity();
@@ -62,6 +67,7 @@ export default function LaporanDriver() {
       columns: [
         { label: "Tanggal", key: "tanggal", type: "date", format: toDate },
         { label: "No Premi Driver", key: "no_premi_driver" },
+        { label: "Entity", key: "entity_kode" },
         { label: "Tanggal Berangkat", key: "tanggal_berangkat", type: "date", format: toDate },
         { label: "Tanggal Kembali", key: "tanggal_kembali", type: "date", format: toDate },
         { label: "No Polisi", key: "no_polisi" },
@@ -92,6 +98,13 @@ export default function LaporanDriver() {
       const ctx: EntityContext = await getEntityContext(parsed.entity_id);
 
       setEntityId(ctx.entity_id);
+
+      const { data: ents } = await supabase.from("entities").select("id, kode");
+      const map: Record<string, string> = {};
+      (ents || []).forEach((e: { id: string; kode: string }) => {
+        map[e.id] = e.kode;
+      });
+      setEntityKodeMap(map);
 
     } catch (err) {
       console.error("Gagal membaca custom_user:", err);
@@ -129,13 +142,15 @@ export default function LaporanDriver() {
   }
 
   async function loadData() {
-    const { data: premi, error } = await supabase
+    let qPremi = supabase
       .from("premi_driver")
-      .select("id, no_premi_driver, no_polisi, kode_rute, potongan_jaminan, tanggal, tanggal_berangkat, tanggal_kembali")
+      .select("id, no_premi_driver, entity_id, no_polisi, kode_rute, potongan_jaminan, tanggal, tanggal_berangkat, tanggal_kembali")
       .ilike("driver", selectedDriver.trim())
-      .eq("entity_id", entityId)
-      .gt("potongan_jaminan", 0) // 🔥 FILTER DI SINI
-      .order("tanggal", { ascending: true });
+      .gt("potongan_jaminan", 0); // 🔥 FILTER DI SINI
+
+    const { data: premi, error } = await qPremi.order("tanggal", {
+      ascending: true,
+    });
 
     if (error) {
       console.error(error);
@@ -146,6 +161,7 @@ export default function LaporanDriver() {
     const premiRows = (premi || []).map((p) => ({
       no: 0,
       no_premi_driver: p.no_premi_driver,
+      entity_kode: entityKodeMap[p.entity_id || ""] || "",
       tanggal: p.tanggal,
       no_polisi: p.no_polisi,
       kode_rute: p.kode_rute,
@@ -155,16 +171,18 @@ export default function LaporanDriver() {
     }));
 
     // 🔴 DATA DARI KAS HARIAN (jaminan driver)
-    const { data: kas } = await supabase
+    let qKas = supabase
       .from("kas_harian")
-      .select("tanggal, nominal, bukti_transaksi, jenis_transaksi, driver, keterangan, kategori")
+      .select("tanggal, nominal, bukti_transaksi, entity_id, jenis_transaksi, driver, keterangan, kategori")
       .ilike("driver", selectedDriver.trim())
-      .eq("entity_id", entityId)
       .eq("kategori", "Jaminan Driver"); // 🔥 harus sama dengan nama di DB
+
+    const { data: kas } = await qKas;
 
     const kasRows = (kas || []).map((k) => ({
       no: 0,
       no_premi_driver: k.bukti_transaksi || "Kas Jaminan",
+      entity_kode: entityKodeMap[k.entity_id || ""] || "",
       tanggal: k.tanggal,
       no_polisi: "-",
       kode_rute: k.keterangan || "Kas Jaminan",
@@ -297,6 +315,7 @@ export default function LaporanDriver() {
               <th className="border px-2 py-1">No</th>
               <th className="border px-2 py-1">Tanggal</th>
               <th className="border px-2 py-1">No Bukti Transaksi</th>
+              <th className="border px-2 py-1">Entity</th>
               <th className="border px-2 py-1">Tgl Brkt & Kembali</th>
               <th className="border px-2 py-1">Nopol</th>
               <th className="border px-2 py-1">Keterangan</th>
@@ -312,6 +331,7 @@ export default function LaporanDriver() {
                   {formatTanggal(row.tanggal)}
                 </td>
                 <td className="border px-2 py-1">{row.no_premi_driver}</td>
+                <td className="border px-2 py-1 text-center">{row.entity_kode}</td>
                 <td className="border px-2 py-1">
                   {formatTanggal(row.tanggal_berangkat)} - {formatTanggal(row.tanggal_kembali)}
                 </td>
@@ -326,7 +346,7 @@ export default function LaporanDriver() {
 
           <tfoot>
             <tr className="bg-gray-100 font-bold">
-              <td colSpan={6} className="border px-2 py-1 text-right">
+              <td colSpan={7} className="border px-2 py-1 text-right">
                 TOTAL
               </td>
               <td className="border font-bold px-2 py-1 text-right">

@@ -4,7 +4,7 @@ import { supabase } from "../lib/supabaseClient";
 import { FiEdit, FiTrash2, FiPlus, FiX, FiDownload, FiPrinter } from "react-icons/fi";
 import { exportTableToExcel } from "../utils/exportTableToExcel";
 import { insertWithAutoNomor } from "../lib/dbUtils";
-import { getCustomUserId } from "../lib/authUser";
+import { getCustomUserId, requireActiveUserId } from "../lib/authUser";
 import { getEntityContext, type EntityContext } from "../lib/entityContext";
 import type { Range } from "react-date-range";
 import { DateRangePicker } from "react-date-range";
@@ -150,10 +150,12 @@ export default function PremiDriver() {
   async function loadJenisPotongan() {
     if (!entityCtx?.entity_id) return;
 
+    // Jenis potongan master hanya ada di entity PUSAT, jadi jangan
+    // disaring per entity login (outlet akan kosong). Ambil semua,
+    // deduplikasi per nama dengan mengutamakan milik entity sendiri.
     const { data, error } = await supabase
       .from("jenis_potongan")
       .select("*")
-      .eq("entity_id", entityCtx.entity_id)
       .order("nama");
 
     if (error) {
@@ -161,7 +163,13 @@ export default function PremiDriver() {
       return;
     }
 
-    setJenisPotonganList(data || []);
+    const perNama = new Map<string, JenisPotongan>();
+    for (const j of (data || []) as (JenisPotongan & { entity_id?: string })[]) {
+      const kunci = (j.nama || "").trim().toLowerCase();
+      const ada = perNama.get(kunci) as (JenisPotongan & { entity_id?: string }) | undefined;
+      if (!ada || j.entity_id === entityCtx.entity_id) perNama.set(kunci, j);
+    }
+    setJenisPotonganList([...perNama.values()]);
   }
 
   useEffect(() => {
@@ -240,6 +248,7 @@ export default function PremiDriver() {
     kode_rute: "",
     premi: 0,
     perpal: 0,
+    bonus: 0,
     potongan: 0,
     jumlah: 0,
     keterangan: "",
@@ -261,6 +270,7 @@ export default function PremiDriver() {
     kode_rute: "",
     premi: 0,
     perpal: 0,
+    bonus: 0,
     potongan: 0,
     jumlah: 0,
     keterangan: "",
@@ -687,6 +697,12 @@ export default function PremiDriver() {
 
     setLoading(true);
 
+    // Filter tanggal di server bila rentang dipilih; tanpa rentang
+    // ambil 1000 terbaru saja (data lama lewat pemilih rentang tanggal).
+    const fmtTgl = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const adaRentang = !!(range[0]?.startDate && range[0]?.endDate);
+
     let allData: PremiData[] = [];
     let page = 0;
     const pageSize = 1000;
@@ -705,6 +721,12 @@ export default function PremiDriver() {
         query = query.eq("entity_id", entityCtx.entity_id);
       }
 
+      if (adaRentang) {
+        query = query
+          .gte("tanggal", fmtTgl(range[0].startDate as Date))
+          .lte("tanggal", fmtTgl(range[0].endDate as Date));
+      }
+
       const { data, error } = await query;
 
       if (error) {
@@ -717,6 +739,7 @@ export default function PremiDriver() {
       allData = [...allData, ...data];
 
       if (data.length < pageSize) break;
+      if (!adaRentang) break; // default cukup 1000 terbaru
 
       page++;
     }
@@ -737,6 +760,13 @@ export default function PremiDriver() {
       fetchEntities();
     }
   }, [selectedEntityId, entityCtx]);
+
+  // Rentang tanggal berubah -> ambil ulang dari server
+  useEffect(() => {
+    if (!entityCtx) return;
+    fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [range]);
 
   // --- Fungsi pilih SJ (ditrigger sebelum blur karena onMouseDown di item) ---
   const handleSelectSj = async (sj: SuratJalanRow) => {
@@ -1017,6 +1047,8 @@ export default function PremiDriver() {
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (isSubmitting) return false; // ⛔ cegah submit ganda
+    const activeUserId = requireActiveUserId(customUser?.id);
+    if (!activeUserId) return false;
     setIsSubmitting(true);
 
     // === Validasi wajib isi ===
@@ -1111,7 +1143,7 @@ export default function PremiDriver() {
     cleanedData.jumlah = premi + bonus + perpal - totalPotongan;
     cleanedData.potongan = totalPotongan;
 
-    cleanedData.user_id = getCustomUserId();
+    cleanedData.user_id = activeUserId;
 
     // === Hapus kolom auto-generated ===
     delete cleanedData.id;
@@ -1268,7 +1300,7 @@ export default function PremiDriver() {
     const transaksi: KasTransaksi[] = [];
     const waktuNow = new Date().toTimeString().slice(0, 8); // hasil: HH:mm:ss lokal
     const keteranganBase = `${formData.driver} ${formData.no_polisi} ${formData.no_surat_jalan}`;
-    const currentUserId = getCustomUserId();
+    const currentUserId = activeUserId;
     let urutan = 1;
 
     if (cleanedData.premi) {
@@ -1479,7 +1511,7 @@ export default function PremiDriver() {
         return;
       }
 
-      const currentUserId = getCustomUserId();
+      const currentUserId = activeUserId;
 
       // 1) Perbarui/hapus baris lama yang cocok — JAGA waktu/urutan (jangan overwrite waktu)
       for (const old of oldKas ?? []) {
@@ -1658,7 +1690,7 @@ export default function PremiDriver() {
             sumber_id: finalId,
             bukti_transaksi: formData.no_premi_driver,
             urutan: curUrutan,
-            user_id: await getCustomUserId(),
+            user_id: activeUserId,
             updated_at: createdAtForRow,
             created_at: createdAtForRow,
             entity_id: targetEntity,
@@ -1727,7 +1759,7 @@ export default function PremiDriver() {
             sumber_id: finalId,
             bukti_transaksi: formData.no_premi_driver,
             urutan: urutanPointer,
-            user_id: await getCustomUserId(),
+            user_id: activeUserId,
             updated_at: createdAtForRow,
             created_at: createdAtForRow,
             entity_id: targetEntity,

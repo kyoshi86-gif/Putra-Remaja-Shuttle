@@ -3,7 +3,7 @@ import { supabase } from "../lib/supabaseClient";
 import {FiEdit, FiTrash2, FiPlus, FiX, FiDownload, FiPrinter} from "react-icons/fi";
 import { exportTableToExcel } from "../utils/exportTableToExcel";
 import { insertWithAutoNomor } from "../lib/dbUtils";
-import { getCustomUserId } from "../lib/authUser";
+import { requireActiveUserId } from "../lib/authUser";
 import { toDate } from "./SuratJalan";
 import { getEntityContext, type EntityContext } from "../lib/entityContext";
 import type { Range } from "react-date-range";
@@ -214,7 +214,17 @@ useEffect(() => {
       query = query.eq("entity_id", entityCtx.entity_id);
     }
 
-    // ✅ pagination loop hemat egress
+    // Filter tanggal di server bila rentang dipilih; tanpa rentang
+    // ambil 1000 terbaru saja (data lama lewat pemilih rentang tanggal).
+    const fmtTgl = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const adaRentang = !!(range[0]?.startDate && range[0]?.endDate);
+    if (adaRentang) {
+      query = query
+        .gte("tanggal", fmtTgl(range[0].startDate as Date))
+        .lte("tanggal", fmtTgl(range[0].endDate as Date));
+    }
+
     let allData: UangSakuData[] = [];
     let from = 0;
     const batchSize = 1000;
@@ -232,6 +242,7 @@ useEffect(() => {
       allData = [...allData, ...(chunk as UangSakuData[])];
 
       if (chunk.length < batchSize) break;
+      if (!adaRentang) break; // default cukup 1000 terbaru
 
       from += batchSize;
     }
@@ -243,7 +254,8 @@ useEffect(() => {
   // ✅ panggil ulang setiap kali filter outlet atau context berubah
   useEffect(() => {
     fetchData();
-  }, [selectedEntityId, entityCtx]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEntityId, entityCtx, range]);
 
   // --- CEGAH EDIT TERHAPUS ---
   const cekKasStatus = async (data: UangSakuData[]) => {
@@ -376,9 +388,61 @@ useEffect(() => {
     );
   };
 
+  // Uang saku yang surat jalannya sudah diproses Premi Driver TIDAK boleh
+  // dihapus langsung: baris kas keluarnya hilang sedangkan realisasi saku
+  // di premi tetap tinggal, sehingga saldo kas sistem kelebihan (selisih
+  // kas 21 Nov 2026). Hapus Premi Driver-nya dulu, baru uang sakunya.
+  const cekPremiUntukUangSaku = async (ids: number[]): Promise<string[]> => {
+    const { data: rows, error: usErr } = await supabase
+      .from("uang_saku_driver")
+      .select("id, no_uang_saku, no_surat_jalan")
+      .in("id", ids);
+    if (usErr) throw usErr;
+    const sjList = [
+      ...new Set((rows ?? []).map((r) => r.no_surat_jalan).filter(Boolean)),
+    ];
+    if (sjList.length === 0) return [];
+    const { data: premis, error: pdErr } = await supabase
+      .from("premi_driver")
+      .select("no_premi_driver, no_surat_jalan")
+      .in("no_surat_jalan", sjList);
+    if (pdErr) throw pdErr;
+    return (premis ?? []).map((p) => {
+      const us = (rows ?? []).find((r) => r.no_surat_jalan === p.no_surat_jalan);
+      return `${us?.no_uang_saku ?? "Uang saku"} (${p.no_surat_jalan}) sudah diproses di Premi Driver ${p.no_premi_driver}`;
+    });
+  };
+
+  const tolakBilaSudahPremi = async (
+    ids: number[],
+    aksi: "dihapus" | "diedit" = "dihapus"
+  ): Promise<boolean> => {
+    let terhalang: string[];
+    try {
+      terhalang = await cekPremiUntukUangSaku(ids);
+    } catch {
+      alert(
+        `❌ Gagal memeriksa Premi Driver, ${
+          aksi === "diedit" ? "pengeditan" : "penghapusan"
+        } dibatalkan demi keamanan kas. Coba lagi.`
+      );
+      return true;
+    }
+    if (terhalang.length > 0) {
+      alert(
+        `❌ Tidak bisa ${aksi}:\n` +
+          terhalang.join("\n") +
+          `\n\nHapus Premi Driver-nya terlebih dahulu, baru uang sakunya bisa ${aksi}.`
+      );
+      return true;
+    }
+    return false;
+  };
+
   // --- DELETE SELECTED ---
   const handleDeleteSelected = async () => {
     if (selected.length === 0) return alert("Pilih data terlebih dahulu!");
+    if (await tolakBilaSudahPremi(selected)) return;
     if (!confirm("Yakin ingin hapus data terpilih?")) return;
 
     const targetEntity = selectedEntityId ?? entityCtx?.entity_id;
@@ -517,11 +581,14 @@ useEffect(() => {
   };
 
   // --- EDIT ---
-  const handleEdit = (item: UangSakuData) => {
+  const handleEdit = async (item: UangSakuData) => {
     if (kasHilangMap[item.id]) {
       alert("❌ Transaksi kas sudah dihapus. Tidak bisa diedit.");
       return;
     }
+    // Sama seperti Delete: uang saku yang sudah diproses Premi Driver
+    // tidak boleh diedit (nominal/SJ berubah, realisasi di premi tidak).
+    if (await tolakBilaSudahPremi([item.id], "diedit")) return;
 
     setFormData({
       ...item,
@@ -537,6 +604,7 @@ useEffect(() => {
 
   // --- DELETE ROW ---
   const handleDelete = async (id: number) => {
+    if (await tolakBilaSudahPremi([id])) return;
     if (!confirm("Yakin ingin hapus data ini?")) return;
 
     const targetEntity = selectedEntityId ?? entityCtx?.entity_id;
@@ -633,6 +701,9 @@ const handleSubmit = async (e?: React.FormEvent<HTMLFormElement>) => {
       : entityCtx?.entity_id;
 
   try {
+    const activeUserId = requireActiveUserId(customUser?.id);
+    if (!activeUserId) return false;
+
     // --- Validasi wajib ---
     const wajibIsi = [
       { field: "no_surat_jalan", label: "No Surat Jalan" },
@@ -673,6 +744,7 @@ const handleSubmit = async (e?: React.FormEvent<HTMLFormElement>) => {
     const waktu = new Date().toTimeString().slice(0, 8);
 
     if (isEdit) {
+        if (await tolakBilaSudahPremi([Number(formData.id)], "diedit")) return false;
         // --- UPDATE Uang Saku Driver ---
         const { error } = await supabase
           .from("uang_saku_driver")
@@ -701,7 +773,7 @@ const handleSubmit = async (e?: React.FormEvent<HTMLFormElement>) => {
 
           const saldoAwalLama = Number(kasLama?.saldo_awal ?? 0);
           const saldoAkhirBaru = saldoAwalLama - nominalBaru;
-          const currentUserId = getCustomUserId() ?? "";
+          const currentUserId = activeUserId;
           const keberangkatan = toWIBDateString(new Date(formData.tanggal_berangkat), "display");
           const rute = formData.kode_rute ?? "";
 
@@ -802,7 +874,7 @@ const handleSubmit = async (e?: React.FormEvent<HTMLFormElement>) => {
         const saldoAwal = Number(lastRow?.saldo_akhir ?? 0);
         const nominal = Number(cleanedData.jumlah ?? 0);
         const saldoAkhir = saldoAwal - nominal;
-        const currentUserId = getCustomUserId();
+        const currentUserId = activeUserId;
 
         // ✅ rakit keterangan dengan format sama seperti update
         const keberangkatan = toWIBDateString(new Date(formData.tanggal_berangkat), "display"); 

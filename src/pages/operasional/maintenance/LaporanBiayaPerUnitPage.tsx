@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "../../../lib/supabaseClient";
 import { hasAccess } from "../../../lib/hasAccess";
+import * as XLSX from "xlsx";
 
 // ---------- Format tanggal dd/mm/yyyy ----------
 function fmtTanggal(v?: string | null): string {
@@ -88,6 +89,48 @@ export default function LaporanBiayaPerUnitPage() {
       .then(({ data }) => setUnits(data ?? []));
   }, [perm]);
 
+  // Nama file unduhan: namafile_range-tanggal (cth laporan-biaya-per-unit_2026-12-01_2026-12-31)
+  const namaFile = `laporan-biaya-per-unit_${fFrom}_${fTo}`;
+
+  const exportExcel = () => {
+    const data = rows.map((r) => ({
+      Kode: r.kode,
+      Nopol: r.plat,
+      Tipe: r.tipe || "-",
+      "Jumlah SPK": Number(r.spk_count) || 0,
+      "Total Biaya": Number(r.total_biaya) || 0,
+    }));
+    data.push({ Kode: "", Nopol: "", Tipe: "Total Keseluruhan", "Jumlah SPK": 0, "Total Biaya": Number(grand) || 0 });
+    const ws = XLSX.utils.json_to_sheet(data);
+    ws["!cols"] = [{ wch: 12 }, { wch: 16 }, { wch: 18 }, { wch: 14 }, { wch: 18 }];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Biaya Per Unit");
+    XLSX.writeFile(wb, `${namaFile}.xlsx`);
+  };
+
+  const cetakPdf = () => {
+    const w = window.open("", "_blank");
+    if (!w) return;
+    const baris = rows.map((r) => `<tr><td>${r.kode}</td><td>${r.plat}</td><td>${r.tipe || "-"}</td><td class="r">${fmtUang(r.spk_count)}</td><td class="r">${fmtUang(r.total_biaya)}</td></tr>`).join("");
+    w.document.write(`<!doctype html><html><head><title>${namaFile}</title><style>
+      body{font-family:Arial,sans-serif;font-size:12px;color:#111}
+      h1{font-size:16px;margin:0 0 4px} .sub{color:#555;margin-bottom:12px}
+      table{width:100%;border-collapse:collapse} th,td{border:1px solid #ccc;padding:6px 8px;text-align:left}
+      th{background:#f3f4f6;text-transform:uppercase;font-size:11px} .r{text-align:right}
+      tfoot td{font-weight:bold;background:#f9fafb}
+      @media print{body{margin:0}}
+    </style></head><body>
+      <h1>Laporan Biaya Per Unit</h1>
+      <div class="sub">Periode: ${fmtTanggal(fFrom)} — ${fmtTanggal(fTo)} · Biaya = total spare part/perbaikan dari SPK (di luar SPK dibatalkan).</div>
+      <table><thead><tr><th>Kode</th><th>Nopol</th><th>Tipe</th><th class="r">Jumlah SPK</th><th class="r">Total Biaya</th></tr></thead>
+      <tbody>${baris || '<tr><td colspan="5" style="text-align:center;color:#999">Tidak ada data untuk periode/filter ini.</td></tr>'}</tbody>
+      <tfoot><tr><td colspan="4" class="r">Total Keseluruhan</td><td class="r">${fmtUang(grand)}</td></tr></tfoot></table>
+    </body></html>`);
+    w.document.close();
+    w.focus();
+    w.print();
+  };
+
   if (!perm) {
     return <div className="text-sm text-red-600">Kamu tidak punya akses untuk halaman ini.</div>;
   }
@@ -141,10 +184,22 @@ export default function LaporanBiayaPerUnitPage() {
           />
         </div>
         <button
-          onClick={load} disabled={loading}
+          onClick={() => load()} disabled={loading}
           className="text-sm bg-blue-600 text-white rounded px-4 py-1.5 hover:bg-blue-700 disabled:opacity-50"
         >
           {loading ? "Memuat…" : "Cari"}
+        </button>
+        <button
+          onClick={exportExcel} disabled={loading || rows.length === 0}
+          className="text-sm bg-green-600 text-white rounded px-4 py-1.5 hover:bg-green-700 disabled:opacity-50"
+        >
+          Export Excel
+        </button>
+        <button
+          onClick={cetakPdf} disabled={loading}
+          className="text-sm bg-red-600 text-white rounded px-4 py-1.5 hover:bg-red-700 disabled:opacity-50"
+        >
+          Cetak PDF
         </button>
         <button
           onClick={() => { const d = monthBounds(); setFFrom(d.from); setFTo(d.to); setFQ(""); setSelUnit(""); load({ q: "", from: d.from, to: d.to }); }}

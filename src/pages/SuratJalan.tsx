@@ -2,7 +2,7 @@ import { useRef, useState, useEffect } from "react";
 import { supabase } from "../lib/supabaseClient";
 import { FiEdit, FiTrash2, FiPlus, FiX, FiDownload, FiPrinter } from "react-icons/fi";
 import { exportTableToExcel } from "../utils/exportTableToExcel";
-import { getCustomUserId } from "../lib/authUser";
+import { requireActiveUserId } from "../lib/authUser";
 import { insertWithAutoNomor } from "../lib/dbUtils";
 import { hasAccess } from "../lib/hasAccess";
 import { getWIBTimestampFromUTC } from "../utils/time";
@@ -372,6 +372,21 @@ const handleSelectKodeRute = (item: Rute) => {
       query = query.eq("entity_id", entityCtx.entity_id);
     }
 
+    // FILTER TANGGAL DI SERVER (hemat egress): tampilan default memang
+    // bulan berjalan; bila rentang dipilih, ambil rentang itu saja.
+    const fmtTgl = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    if (isRangeSelected && range[0]?.startDate && range[0]?.endDate) {
+      query = query
+        .gte("tanggal_berangkat", fmtTgl(range[0].startDate))
+        .lte("tanggal_berangkat", fmtTgl(range[0].endDate));
+    } else {
+      const now = new Date();
+      query = query
+        .gte("tanggal_berangkat", fmtTgl(new Date(now.getFullYear(), now.getMonth(), 1)))
+        .lte("tanggal_berangkat", fmtTgl(new Date(now.getFullYear(), now.getMonth() + 1, 0)));
+    }
+
     const pageSize = 1000;
     let from = 0;
     let allData: SuratJalanData[] = [];
@@ -397,6 +412,13 @@ const handleSelectKodeRute = (item: Rute) => {
 
     setLoading(false);
   };
+
+  // Rentang tanggal berubah -> ambil ulang dari server
+  useEffect(() => {
+    if (!entityCtx?.entity_id) return;
+    fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [range, isRangeSelected]);
 
   // --- Fetch Dropdown Data ---
   const fetchDropdownData = async () => {
@@ -751,9 +773,9 @@ const handleSelectKodeRute = (item: Rute) => {
   // --- Submit ---
   const handleSubmit = async () => {
     if (isSubmitting) return false; // ⛔ cegah submit ganda
+    const userId = requireActiveUserId();
+    if (!userId) return false;
     setIsSubmitting(true);
-
-    const userId = await getCustomUserId();
 
     try {
       // --- Validasi wajib ---
